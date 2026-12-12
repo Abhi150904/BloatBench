@@ -2,9 +2,17 @@ import json
 from collections.abc import Callable
 from pathlib import Path
 
+import openai
+
 from bloatbench.adapters.base import AgentResult
 
 MAX_TURNS = 8
+TOOL_CALL_RETRIES = 2  # extra tries when the provider rejects a malformed tool call
+RETRY_NUDGE = {
+    "role": "user",
+    "content": "Your last tool call had invalid JSON arguments. "
+    "Call the tool again with valid JSON.",
+}
 MAX_OUTPUT = 4000  # chars of tool output sent back; keeps token spend bounded
 
 SYSTEM = (
@@ -66,16 +74,33 @@ def run_loop(
 ) -> AgentResult:
     """Chat with tools until the model stops calling them or MAX_TURNS is reached."""
     messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": prompt}]
-    tokens = 0
+    tokens = invalid = 0
+
+    def result(turns: int, finished: bool) -> AgentResult:
+        return AgentResult(turns, tokens, finished=finished, invalid_tool_calls=invalid)
+
     for turn in range(1, MAX_TURNS + 1):
-        response = client.chat(model=model, messages=messages, tools=TOOLS)
+        for _ in range(1 + TOOL_CALL_RETRIES):
+            try:
+                response = client.chat(model=model, messages=messages, tools=TOOLS)
+                break
+            except openai.BadRequestError as e:
+                if e.code != "tool_use_failed":  # Groq's code for a malformed tool call
+                    raise
+                invalid += 1
+                if messages[-1] is not RETRY_NUDGE:  # so the retry is not an identical request
+                    messages.append(RETRY_NUDGE)
+        else:
+            return result(turn, finished=False)
+        if messages[-1] is RETRY_NUDGE:  # valid reply: keep the nudge out of the history
+            messages.pop()
         tokens += (response.get("usage") or {}).get("total_tokens") or 0
         msg = response["choices"][0]["message"]
         calls = msg.get("tool_calls") or []
         # Re-send only the standard fields; providers reject the SDK's extra null keys.
         messages.append({"role": "assistant", "content": msg.get("content")})
         if not calls:
-            return AgentResult(turns=turn, tokens=tokens, finished=True)
+            return result(turn, finished=True)
         # Echo calls back as received: Gemini needs its extra_content.thought_signature.
         messages[-1]["tool_calls"] = [{k: v for k, v in c.items() if v is not None} for c in calls]
         for c in calls:
@@ -88,4 +113,4 @@ def run_loop(
             messages.append(
                 {"role": "tool", "tool_call_id": c["id"], "content": output[-MAX_OUTPUT:]}
             )
-    return AgentResult(turns=MAX_TURNS, tokens=tokens, finished=False)
+    return result(MAX_TURNS, finished=False)

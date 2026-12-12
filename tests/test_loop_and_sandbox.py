@@ -3,10 +3,12 @@ import shutil
 import subprocess
 from pathlib import Path
 
+import httpx2
+import openai
 import pytest
 
 from bloatbench.adapters.base import Agent, AgentResult
-from bloatbench.agent.loop import MAX_TURNS, TOOLS, run_loop
+from bloatbench.agent.loop import MAX_TURNS, RETRY_NUDGE, TOOLS, run_loop
 from bloatbench.runner import sandbox
 from bloatbench.tasks.loader import load_task
 
@@ -32,6 +34,64 @@ class ScriptedClient:
         self.requests.append(request)
         message = self.messages.pop(0) if len(self.messages) > 1 else self.messages[0]
         return {"choices": [{"message": message}], "usage": {"total_tokens": 10}}
+
+
+def tool_use_failed():
+    response = httpx2.Response(400, request=httpx2.Request("POST", "http://x"))
+    body = {"message": "Failed to call a function", "code": "tool_use_failed"}
+    return openai.BadRequestError("Error code: 400", response=response, body=body)
+
+
+class FlakyClient(ScriptedClient):
+    """Fake Client whose first `failures` calls are rejected as malformed tool calls."""
+
+    def __init__(self, failures, *messages):
+        super().__init__(*messages)
+        self.failures = failures
+        self.sent = []  # snapshot of the messages in every request, failed ones included
+
+    def chat(self, **request):
+        self.sent.append(list(request["messages"]))
+        if self.failures:
+            self.failures -= 1
+            raise tool_use_failed()
+        return super().chat(**request)
+
+
+def test_rejected_tool_call_is_retried(tmp_path):
+    client = FlakyClient(2, {"content": "done"})
+    result = run_loop(client, "m", tmp_path, "do it", lambda c: "")
+    assert (result.finished, result.turns, result.invalid_tool_calls) == (True, 1, 2)
+
+
+def test_retry_carries_a_nudge_that_leaves_the_history(tmp_path):
+    client = FlakyClient(
+        2, {"content": None, "tool_calls": [call("list_files")]}, {"content": "done"}
+    )
+    run_loop(client, "m", tmp_path, "do it", lambda c: "")
+
+    first, retry1, retry2, turn2 = client.sent
+    assert RETRY_NUDGE not in first
+    assert retry1 == retry2 == [*first, RETRY_NUDGE]  # added once, not once per retry
+    assert RETRY_NUDGE not in turn2 and turn2[: len(first)] == first
+
+
+def test_run_ends_unfinished_when_tool_calls_keep_failing(tmp_path):
+    client = FlakyClient(99, {"content": "done"})
+    result = run_loop(client, "m", tmp_path, "do it", lambda c: "")
+    assert (result.finished, result.turns, result.invalid_tool_calls) == (False, 1, 3)
+    assert client.failures == 96  # one try plus two retries, then stop
+
+
+def test_other_bad_requests_still_raise(tmp_path):
+    class BadKey(ScriptedClient):
+        def chat(self, **request):
+            error = tool_use_failed()
+            error.code = "invalid_api_key"
+            raise error
+
+    with pytest.raises(openai.BadRequestError):
+        run_loop(BadKey(), "m", tmp_path, "do it", lambda c: "")
 
 
 def test_loop_runs_tools_until_final_message(tmp_path):

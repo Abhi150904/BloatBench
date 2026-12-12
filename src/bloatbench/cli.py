@@ -36,6 +36,10 @@ def run(
         runner = ModelAgent(Client(provider, cache, namespace), model, task.image)
     else:
         runner = CommandAgent(agent)
+    if logged := cache.find_run(task.id, task.language, runner.name, model, attempt):
+        typer.echo(f"Attempt {attempt} is already logged; use --attempt for a new one.")
+        typer.echo(_run_line(logged))
+        return
 
     try:
         result = run_task(task, runner)
@@ -54,10 +58,14 @@ def run(
         a.cost,
         result.passed,
         a.finished,
+        a.invalid_tool_calls,
+        attempt,
     )
     status = "pass" if result.passed else "fail"
-    limit = "  (hit turn limit)" if a.finished is False else ""
-    typer.echo(f"{task.id}/{task.language}  {status}  turns={a.turns}{limit} tokens={a.tokens}")
+    if a.finished is False:
+        status += " (not finished)"
+    invalid = f" invalid_tool_calls={a.invalid_tool_calls}" if a.invalid_tool_calls else ""
+    typer.echo(f"{task.id}/{task.language}  {status}  turns={a.turns} tokens={a.tokens}{invalid}")
     if not result.passed:
         typer.echo(result.test_output[-2000:])
 
@@ -69,14 +77,21 @@ def report():
     if not runs:
         typer.echo("No runs yet.")
     for r in runs:
-        status = "pass" if r["passed"] else "fail"
-        if r["finished"] == 0:
-            status += " (hit turn limit)"
-        scores = " ".join(f"{k}={v:g}" for k, v in r["scores"].items())
-        typer.echo(
-            f"{r['task']}/{r['language']}  {r['agent']}  {r['model']}  {status}"
-            f"  turns={r['turns']} tokens={r['tokens']} cost=${r['cost']:.4f}  {scores}".rstrip()
-        )
+        typer.echo(_run_line(r))
+
+
+def _run_line(r: dict) -> str:
+    status = "pass" if r["passed"] else "fail"
+    if r["finished"] == 0:
+        status += " (not finished)"
+    if r["invalid_tool_calls"]:
+        status += f" invalid_tool_calls={r['invalid_tool_calls']}"
+    scores = " ".join(f"{k}={v:g}" for k, v in r["scores"].items())
+    attempt = f"#{r['attempt']}" if r["attempt"] is not None else ""
+    return (
+        f"{r['task']}/{r['language']}  {r['agent']}  {r['model']}{attempt}  {status}"
+        f"  turns={r['turns']} tokens={r['tokens']} cost=${r['cost']:.4f}  {scores}".rstrip()
+    )
 
 
 @app.command("build-images")

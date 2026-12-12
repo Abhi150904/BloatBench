@@ -38,10 +38,10 @@ class Client:
     def chat(self, **request) -> dict:
         fingerprint = {**request, "messages": request.get("messages", [])[:2]}
         blob = json.dumps([self.namespace, self.provider, self.calls, fingerprint], sort_keys=True)
-        self.calls += 1
         key = hashlib.sha256(blob.encode()).hexdigest()
-        if (cached := self.cache.get_call(key)) is not None:
-            return cached
-        response = self.sdk.chat.completions.create(**request).model_dump(mode="json")
-        self.cache.put_call(key, self.namespace, self.provider, request, response)
+        response = self.cache.get_call(key)
+        if response is None:
+            response = self.sdk.chat.completions.create(**request).model_dump(mode="json")
+            self.cache.put_call(key, self.namespace, self.provider, request, response)
+        self.calls += 1  # only after success, so a retried call keeps its number on resume
         return response

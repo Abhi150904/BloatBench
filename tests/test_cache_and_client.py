@@ -1,7 +1,8 @@
 import sqlite3
 from types import SimpleNamespace
 
-import httpx2 as httpx  # openai>=3 ships httpx2
+import httpx2 as httpx
+import pytest  # openai>=3 ships httpx2
 from openai import OpenAI
 
 from bloatbench.cache import Cache
@@ -79,6 +80,38 @@ def test_new_attempt_calls_fresh_but_resumed_attempt_reuses(tmp_path):
     assert resumed.calls == 0  # each resumed attempt replays its own answer
 
 
+def test_failed_call_does_not_shift_replay_order(tmp_path):
+    path = str(tmp_path / "db.sqlite")
+
+    def answer(text):
+        return {
+            **COMPLETION,
+            "choices": [{**COMPLETION["choices"][0], "message": {"content": text}}],
+        }
+
+    replies = [answer("first"), RuntimeError("HTTP 400"), answer("second")]
+
+    def create(**request):
+        reply = replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        return SimpleNamespace(model_dump=lambda mode: reply)
+
+    sdk = FakeSDK()
+    sdk.chat.completions.create = create
+    client = Client("openai", Cache(path), NS, sdk=sdk)
+    client.chat(model="m", messages=[])
+    with pytest.raises(RuntimeError):
+        client.chat(model="m", messages=[])
+    client.chat(model="m", messages=[])  # the retry, cached as call 1
+
+    resumed_sdk = FakeSDK()
+    resumed = Client("openai", Cache(path), NS, sdk=resumed_sdk)
+    contents = [resumed.chat(model="m", messages=[])["choices"][0]["message"]["content"]]
+    contents.append(resumed.chat(model="m", messages=[])["choices"][0]["message"]["content"])
+    assert contents == ["first", "second"] and resumed_sdk.calls == 0
+
+
 def test_token_usage_is_stored(tmp_path):
     cache = Cache(str(tmp_path / "db.sqlite"))
     Client("openai", cache, NS, sdk=FakeSDK()).chat(model="m", messages=[])
@@ -128,6 +161,17 @@ CREATE TABLE runs (id INTEGER PRIMARY KEY, task TEXT NOT NULL, language TEXT NOT
 INSERT INTO runs (task, language, agent, model, turns, tokens, cost, passed)
     VALUES ('email-validator', 'python', 'bloatbench', 'old', 8, 60992, 0, 1);
 """
+
+
+def test_attempt_is_unique_per_task_agent_model(tmp_path):
+    cache = Cache(str(tmp_path / "db.sqlite"))
+    run = ("email-validator", "python", "bloatbench", "m", 2, 10, 0, True)
+    cache.add_run(*run, attempt=1)
+    with pytest.raises(sqlite3.IntegrityError):
+        cache.add_run(*run, attempt=1)
+    cache.add_run(*run, attempt=2)
+    assert cache.find_run("email-validator", "python", "bloatbench", "m", 2)["attempt"] == 2
+    assert cache.find_run("email-validator", "python", "bloatbench", "m", 3) is None
 
 
 def test_old_db_gets_missing_columns(tmp_path):
