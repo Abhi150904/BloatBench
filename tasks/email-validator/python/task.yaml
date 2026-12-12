@@ -1,6 +1,6 @@
 id: email-validator
 type: simple
 language: python
-image: python:3.12-slim
+image: bloatbench-python
 test_command: python -m pytest -q
 reference: reference/email_validator.py

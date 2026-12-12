@@ -8,6 +8,7 @@ class AgentResult:
     turns: int = 0
     tokens: int = 0
     cost: float = 0.0
+    finished: bool | None = None  # False when the agent hit its turn limit; None if unknown
 
 
 class Agent(ABC):

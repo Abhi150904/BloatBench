@@ -22,8 +22,10 @@ def run_namespace(task: str, language: str, agent: str, model: str, attempt: int
 class Client:
     """One chat client for every provider.
 
-    Identical requests within one namespace (see run_namespace) are served from the cache:
-    a resumed attempt replays its own responses, a new attempt makes fresh calls.
+    Calls are cached by namespace (see run_namespace) and call number, so a resumed attempt
+    replays its own responses in order even when tool output (timings, paths) has changed,
+    and a new attempt makes fresh calls. The key also covers the model, tools and the opening
+    messages (system + task prompt), so changing BloatBench's prompts never replays stale replies.
     """
 
     def __init__(self, provider: str, cache: Cache, namespace: str, sdk: OpenAI | None = None):
@@ -31,11 +33,12 @@ class Client:
         self.cache = cache
         self.namespace = namespace
         self.sdk = sdk or make_sdk(provider)
+        self.calls = 0
 
     def chat(self, **request) -> dict:
-        blob = json.dumps(
-            {"namespace": self.namespace, "provider": self.provider, **request}, sort_keys=True
-        )
+        fingerprint = {**request, "messages": request.get("messages", [])[:2]}
+        blob = json.dumps([self.namespace, self.provider, self.calls, fingerprint], sort_keys=True)
+        self.calls += 1
         key = hashlib.sha256(blob.encode()).hexdigest()
         if (cached := self.cache.get_call(key)) is not None:
             return cached

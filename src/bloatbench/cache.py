@@ -10,6 +10,7 @@ CREATE TABLE IF NOT EXISTS api_calls (
     response TEXT NOT NULL,
     prompt_tokens INTEGER,
     completion_tokens INTEGER,
+    total_tokens INTEGER,  -- can exceed prompt + completion: Gemini adds hidden thinking
     created_at TEXT DEFAULT CURRENT_TIMESTAMP
 );
 CREATE TABLE IF NOT EXISTS runs (
@@ -22,6 +23,7 @@ CREATE TABLE IF NOT EXISTS runs (
     tokens INTEGER,
     cost REAL,
     passed INTEGER,
+    finished INTEGER,  -- 1: agent said it was done, 0: hit the turn limit, NULL: unknown
     created_at TEXT DEFAULT CURRENT_TIMESTAMP
 );
 CREATE TABLE IF NOT EXISTS scores (
@@ -52,7 +54,7 @@ class Cache:
         with self.db:
             self.db.execute(
                 "INSERT OR REPLACE INTO api_calls (key, namespace, provider, request, response,"
-                " prompt_tokens, completion_tokens) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                " prompt_tokens, completion_tokens, total_tokens) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     key,
                     namespace,
@@ -61,6 +63,7 @@ class Cache:
                     json.dumps(response),
                     usage.get("prompt_tokens"),
                     usage.get("completion_tokens"),
+                    usage.get("total_tokens"),
                 ),
             )
 
@@ -74,12 +77,13 @@ class Cache:
         tokens: int,
         cost: float,
         passed: bool,
+        finished: bool | None = None,
     ) -> int:
         with self.db:
             cur = self.db.execute(
-                "INSERT INTO runs (task, language, agent, model, turns, tokens, cost, passed)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (task, language, agent, model, turns, tokens, cost, int(passed)),
+                "INSERT INTO runs (task, language, agent, model, turns, tokens, cost, passed,"
+                " finished) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (task, language, agent, model, turns, tokens, cost, passed, finished),
             )
         return cur.lastrowid
 

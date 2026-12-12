@@ -36,17 +36,24 @@ class FakeSDK:
         return SimpleNamespace(model_dump=lambda mode: COMPLETION)
 
 
-def test_same_request_is_served_from_cache(tmp_path):
-    sdk = FakeSDK()
-    client = Client("openai", Cache(str(tmp_path / "db.sqlite")), NS, sdk=sdk)
-    req = {"model": "m", "messages": [{"role": "user", "content": "hello"}]}
+def conversation(system, tool_output):
+    opening = [{"role": "system", "content": system}, {"role": "user", "content": "task"}]
+    return [opening, [*opening, {"role": "tool", "tool_call_id": "c", "content": tool_output}]]
 
-    assert client.chat(**req) == COMPLETION
-    assert client.chat(**req) == COMPLETION
-    assert sdk.calls == 1
 
-    client.chat(model="m", messages=[{"role": "user", "content": "other"}])
-    assert sdk.calls == 2
+def test_resumed_attempt_replays_by_turn_even_if_tool_output_changed(tmp_path):
+    path = str(tmp_path / "db.sqlite")
+
+    def attempt(system, tool_output):
+        sdk = FakeSDK()
+        client = Client("openai", Cache(path), NS, sdk=sdk)
+        for messages in conversation(system, tool_output):
+            assert client.chat(model="m", messages=messages) == COMPLETION
+        return sdk.calls
+
+    assert attempt("sys", "1 passed in 0.28s") == 2
+    assert attempt("sys", "1 passed in 0.31s") == 0  # pytest timing changed; still replayed
+    assert attempt("new sys", "1 passed in 0.28s") == 2  # prompt changed: no stale replies
 
 
 def test_cache_survives_reopen(tmp_path):
@@ -75,9 +82,9 @@ def test_token_usage_is_stored(tmp_path):
     cache = Cache(str(tmp_path / "db.sqlite"))
     Client("openai", cache, NS, sdk=FakeSDK()).chat(model="m", messages=[])
     row = cache.db.execute(
-        "SELECT namespace, prompt_tokens, completion_tokens FROM api_calls"
+        "SELECT namespace, prompt_tokens, completion_tokens, total_tokens FROM api_calls"
     ).fetchone()
-    assert tuple(row) == (NS, 12, 3)
+    assert tuple(row) == (NS, 12, 3, 15)
 
 
 def test_retries_on_429(tmp_path):
