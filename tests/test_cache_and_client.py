@@ -1,3 +1,4 @@
+import sqlite3
 from types import SimpleNamespace
 
 import httpx2 as httpx  # openai>=3 ships httpx2
@@ -115,3 +116,31 @@ def test_runs_and_scores(tmp_path):
     [run] = cache.runs()
     assert run["task"] == "email-validator" and run["passed"] == 1
     assert run["scores"] == {"line_ratio": 1.5, "bloat": 20}
+
+
+OLD_SCHEMA = """
+CREATE TABLE api_calls (key TEXT PRIMARY KEY, namespace TEXT NOT NULL, provider TEXT NOT NULL,
+    request TEXT NOT NULL, response TEXT NOT NULL, prompt_tokens INTEGER,
+    completion_tokens INTEGER, created_at TEXT DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE runs (id INTEGER PRIMARY KEY, task TEXT NOT NULL, language TEXT NOT NULL,
+    agent TEXT NOT NULL, model TEXT NOT NULL, turns INTEGER, tokens INTEGER, cost REAL,
+    passed INTEGER, created_at TEXT DEFAULT CURRENT_TIMESTAMP);
+INSERT INTO runs (task, language, agent, model, turns, tokens, cost, passed)
+    VALUES ('email-validator', 'python', 'bloatbench', 'old', 8, 60992, 0, 1);
+"""
+
+
+def test_old_db_gets_missing_columns(tmp_path):
+    path = str(tmp_path / "old.db")
+    old = sqlite3.connect(path)
+    old.executescript(OLD_SCHEMA)
+    old.close()
+
+    cache = Cache(path)
+    cache.add_run("email-validator", "python", "bloatbench", "new", 4, 900, 0, True, False)
+    Client("openai", cache, NS, sdk=FakeSDK()).chat(model="m", messages=[])
+
+    old_run, new_run = cache.runs()
+    assert (old_run["model"], old_run["finished"]) == ("old", None)  # old rows kept
+    assert (new_run["model"], new_run["finished"]) == ("new", 0)
+    assert cache.db.execute("SELECT total_tokens FROM api_calls").fetchone()[0] == 15

@@ -42,6 +42,21 @@ class Cache:
         self.db = sqlite3.connect(path)
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
+        self._add_missing_columns()
+
+    def _add_missing_columns(self) -> None:
+        """Bring tables from an older bloatbench.db up to SCHEMA."""
+        # SQLite can only add nullable columns without constraints; that is all we ever add.
+        want = sqlite3.connect(":memory:")
+        want.executescript(SCHEMA)
+        tables = [t for (t,) in want.execute("SELECT name FROM sqlite_master WHERE type='table'")]
+        with self.db:
+            for table in tables:
+                have = {r[1] for r in self.db.execute(f"PRAGMA table_info({table})")}
+                for _, column, type_, *_ in want.execute(f"PRAGMA table_info({table})"):
+                    if column not in have:
+                        self.db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {type_}")
+        want.close()
 
     def get_call(self, key: str) -> dict | None:
         row = self.db.execute("SELECT response FROM api_calls WHERE key = ?", (key,)).fetchone()
