@@ -17,3 +17,21 @@ PROVIDERS = {
     "groq": {"base_url": "https://api.groq.com/openai/v1", "key_env": "GROQ_API_KEY"},
     "ollama": {"base_url": "http://localhost:11434/v1", "key_env": None},
 }
+
+# USD per 1M tokens: (input, output). Keyed by provider too, because free tiers belong to the
+# provider: the same model can be free on Groq and paid on Vercel. Checked 2026-12-14.
+PRICES = {
+    ("openai", "gpt-5-mini"): (0.25, 2.00),
+    ("openai", "gpt-5.4-mini"): (0.75, 4.50),
+    ("gemini", "gemini-3.8-flash"): (0, 0),
+    ("groq", "openai/gpt-oss-120b"): (0, 0),
+}
+
+
+def cost(provider: str, model: str, input_tokens: int, output_tokens: int) -> float | None:
+    """USD, or None when the model has no entry in PRICES."""
+    if (provider, model) not in PRICES:
+        return None
+    input_price, output_price = PRICES[provider, model]
+    # shortcut: ignores cached-input discounts, so it can overstate; add a price if that matters.
+    return (input_tokens * input_price + output_tokens * output_price) / 1_000_000

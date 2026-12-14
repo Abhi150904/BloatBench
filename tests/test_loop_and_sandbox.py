@@ -7,9 +7,11 @@ import httpx2
 import openai
 import pytest
 
+from bloatbench import config
 from bloatbench.adapters.base import Agent, AgentResult
 from bloatbench.agent.loop import MAX_TURNS, RETRY_NUDGE, TOOLS, run_loop
 from bloatbench.runner import sandbox
+from bloatbench.scoring.score import score
 from bloatbench.tasks.loader import load_task
 
 TASK = load_task(Path(__file__).parent.parent / "tasks" / "email-validator" / "python")
@@ -26,6 +28,8 @@ def call(name, **args):
 class ScriptedClient:
     """Fake Client: returns the given assistant messages in order (repeating the last one)."""
 
+    provider = "openai"
+
     def __init__(self, *messages):
         self.messages = list(messages)
         self.requests = []
@@ -33,7 +37,10 @@ class ScriptedClient:
     def chat(self, **request):
         self.requests.append(request)
         message = self.messages.pop(0) if len(self.messages) > 1 else self.messages[0]
-        return {"choices": [{"message": message}], "usage": {"total_tokens": 10}}
+        return {
+            "choices": [{"message": message}],
+            "usage": {"prompt_tokens": 6, "total_tokens": 10},
+        }
 
 
 def tool_use_failed():
@@ -113,6 +120,15 @@ def test_loop_runs_tools_until_final_message(tmp_path):
     assert tool_outputs[2] == "ok"
 
 
+def test_cost_comes_from_the_price_table(tmp_path, monkeypatch):
+    monkeypatch.setitem(config.PRICES, ("openai", "m"), (1.0, 10.0))
+    client = ScriptedClient({"content": None, "tool_calls": [call("list_files")]}, {"content": ""})
+    result = run_loop(client, "m", tmp_path, "do it", lambda c: "")
+    assert result.cost == pytest.approx((12 * 1 + 8 * 10) / 1_000_000)  # 2 turns of 6 in, 4 out
+    assert run_loop(client, "unlisted", tmp_path, "do it", lambda c: "").cost is None
+    assert config.cost("groq", "openai/gpt-oss-120b", 1000, 1000) == 0
+
+
 def test_loop_stops_after_max_turns(tmp_path):
     client = ScriptedClient({"content": None, "tool_calls": [call("list_files")]})
     result = run_loop(client, "m", tmp_path, "do it", lambda c: "")
@@ -152,7 +168,7 @@ class CopyAgent(Agent):
 def test_hidden_tests_reach_scoring_but_not_agent_or_files(monkeypatch):
     seen = {}
 
-    def fake_docker_run(image, workdir, command):
+    def fake_docker_run(image, workdir, command, timeout):
         seen.update(image=image, command=command, files=sorted(p.name for p in workdir.iterdir()))
         return subprocess.CompletedProcess([], 0, stdout="1 passed")
 
@@ -176,6 +192,96 @@ def test_tool_output_dirs_are_not_agent_files(monkeypatch):
 
     monkeypatch.setattr(sandbox, "docker_run", lambda *a: subprocess.CompletedProcess([], 1, ""))
     assert list(sandbox.run_task(TASK, JunkAgent()).files) == ["email_validator.py"]
+
+
+def test_agent_tests_do_not_decide_the_result(monkeypatch):
+    seen = []
+
+    def fake_docker_run(image, workdir, command, timeout):
+        seen.extend(sorted(p.name for p in workdir.iterdir()))
+        return subprocess.CompletedProcess([], 0, "")
+
+    monkeypatch.setattr(sandbox, "docker_run", fake_docker_run)
+    sandbox.run_hidden_tests(
+        TASK, {"email_validator.py": "", "test_mine.py": "", "conftest.py": ""}
+    )
+    assert seen == ["email_validator.py", "test_email_validator.py"]
+
+
+@pytest.mark.parametrize(
+    ("code", "output", "broken"),
+    [
+        (1, "failed to connect to the docker API at npipe:...", True),
+        (125, "docker: Error response from daemon: no such image", True),
+        (1, "1 failed", False),
+    ],
+)
+def test_docker_failure_is_not_a_test_failure(monkeypatch, code, output, broken):
+    proc = subprocess.CompletedProcess([], code, output)
+    monkeypatch.setattr(sandbox.subprocess, "run", lambda *a, **k: proc)
+    if broken:
+        with pytest.raises(sandbox.DockerError):
+            sandbox.docker_run("img", Path("."), "pytest")
+    else:
+        assert sandbox.docker_run("img", Path("."), "pytest") is proc
+
+
+class FakeSubprocess:
+    """Fake subprocess.run: records calls; `docker run` gives `outcome`, returned or raised."""
+
+    def __init__(self, monkeypatch, outcome):
+        self.calls = []
+        self.outcome = outcome
+        monkeypatch.setattr(sandbox.subprocess, "run", self.run)
+
+    def run(self, args, **kwargs):
+        self.calls.append((args, kwargs))
+        if args[1] == "run" and isinstance(self.outcome, Exception):
+            raise self.outcome
+        return self.outcome
+
+
+def test_container_is_named_limited_and_writes_no_bytecode(monkeypatch):
+    fake = FakeSubprocess(monkeypatch, subprocess.CompletedProcess([], 0, "ok"))
+    sandbox.docker_run("img", Path("."), "pytest", timeout=10)
+    sandbox.docker_run("img", Path("."), "pytest", timeout=10)
+    (args, kwargs), (other_args, _) = fake.calls
+    assert args[args.index("-e") + 1] == "PYTHONDONTWRITEBYTECODE=1"
+    assert args[-5:] == ["timeout", "10", "sh", "-c", "pytest"] and kwargs["timeout"] == 40
+    name = args.index("--name") + 1
+    assert args[name] != other_args[name]
+
+
+def test_hung_container_is_killed(monkeypatch):
+    fake = FakeSubprocess(monkeypatch, subprocess.TimeoutExpired("docker", 40))
+    with pytest.raises(sandbox.DockerError, match="container timed out"):
+        sandbox.docker_run("img", Path("."), "pytest", timeout=10)
+    (run_args, _), (kill_args, _) = fake.calls
+    assert kill_args == ["docker", "kill", run_args[run_args.index("--name") + 1]]
+
+
+def test_undeletable_leftover_does_not_crash_a_run(monkeypatch, tmp_path):
+    def locked(*args, **kwargs):
+        raise PermissionError("[WinError 5] Access is denied")
+
+    FakeSubprocess(monkeypatch, subprocess.CompletedProcess([], 0, "1 passed"))
+    monkeypatch.setattr("tempfile.tempdir", str(tmp_path))  # pytest deletes what we can't
+    with monkeypatch.context() as m:
+        m.setattr("os.unlink", locked)
+        m.setattr("os.rmdir", locked)
+        result = sandbox.run_task(TASK, CopyAgent(TASK.path / "reference"))
+    assert result.passed
+
+
+def test_progress_goes_to_stderr(monkeypatch, tmp_path, capsys):
+    FakeSubprocess(monkeypatch, subprocess.CompletedProcess([], 0, "1 passed"))
+    run_loop(ScriptedClient({"content": "done"}), "m", tmp_path, "do it", lambda c: "")
+    result = sandbox.run_task(TASK, CopyAgent(TASK.path / "reference"))
+    score(TASK, result.files)
+    out, err = capsys.readouterr()
+    lines = err.splitlines()
+    assert lines[:3] == ["agent turn 1", "running hidden tests", "scoring: test run 1/30"]
+    assert out == ""
 
 
 def docker_running() -> bool:
@@ -204,3 +310,11 @@ def test_containers_have_no_network(images, tmp_path):
 def test_run_task_in_docker(images, solution, passed):
     result = sandbox.run_task(TASK, CopyAgent(TASK.path / solution))
     assert result.passed is passed, result.test_output
+
+
+@needs_docker
+def test_score_in_docker(images):
+    files = sandbox.read_files(TASK.path / "reference")
+    files["email_validator.py"] += "\n\ndef unused():\n    return 1\n"
+    scores = score(TASK, files)
+    assert (scores["removable_lines"], scores["removable_share"]) == (2, 0.25)

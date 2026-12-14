@@ -1,18 +1,37 @@
 import hashlib
 import json
 import os
+import re
 
-from openai import OpenAI
+from openai import DefaultHttpxClient, OpenAI
 
 from bloatbench.cache import Cache
 from bloatbench.config import PROVIDERS
 
+MAX_RETRY_DELAY = 60  # seconds
 
-def make_sdk(provider: str) -> OpenAI:
+
+def _refuse_long_waits(response) -> None:
+    """Stop the SDK from retrying a 429 that asks for a long wait, e.g. a used-up daily quota."""
+    if response.status_code != 429:
+        return
+    response.read()
+    in_body = re.search(r'"retryDelay":\s*"([\d.]+)s"', response.text)  # Gemini
+    delay = response.headers.get("retry-after") or (in_body and in_body[1])
+    try:
+        too_long = float(delay) > MAX_RETRY_DELAY
+    except (TypeError, ValueError):  # no delay given, or an HTTP date: leave it to the SDK
+        return
+    if too_long:
+        response.headers["x-should-retry"] = "false"  # the SDK obeys this header
+
+
+def make_sdk(provider: str, transport=None) -> OpenAI:
     cfg = PROVIDERS[provider]
     key = os.environ[cfg["key_env"]] if cfg["key_env"] else "unused"
     # The SDK retries 429s (and 5xx) itself with exponential backoff, honoring Retry-After.
-    return OpenAI(base_url=cfg["base_url"], api_key=key, max_retries=5)
+    http = DefaultHttpxClient(transport=transport, event_hooks={"response": [_refuse_long_waits]})
+    return OpenAI(base_url=cfg["base_url"], api_key=key, max_retries=5, http_client=http)
 
 
 def run_namespace(task: str, language: str, agent: str, model: str, attempt: int) -> str:

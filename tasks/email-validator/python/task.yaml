@@ -2,5 +2,5 @@ id: email-validator
 type: simple
 language: python
 image: bloatbench-python
-test_command: python -m pytest -q
+test_command: python -m pytest -q -p no:cacheprovider
 reference: reference/email_validator.py

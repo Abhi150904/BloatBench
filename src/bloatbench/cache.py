@@ -97,7 +97,7 @@ class Cache:
         model: str,
         turns: int,
         tokens: int,
-        cost: float,
+        cost: float | None,
         passed: bool,
         finished: bool | None = None,
         invalid_tool_calls: int = 0,

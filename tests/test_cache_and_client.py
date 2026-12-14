@@ -2,11 +2,11 @@ import sqlite3
 from types import SimpleNamespace
 
 import httpx2 as httpx
+import openai
 import pytest  # openai>=3 ships httpx2
-from openai import OpenAI
 
 from bloatbench.cache import Cache
-from bloatbench.providers.client import Client, run_namespace
+from bloatbench.providers.client import Client, make_sdk, run_namespace
 
 NS = run_namespace("email-validator", "python", "model", "m", 1)
 
@@ -121,25 +121,32 @@ def test_token_usage_is_stored(tmp_path):
     assert tuple(row) == (NS, 12, 3, 15)
 
 
-def test_retries_on_429(tmp_path):
+@pytest.mark.parametrize(
+    ("headers", "body", "requests"),
+    [
+        ({"retry-after": "0.01"}, {}, 3),  # short wait: retried until it succeeds
+        ({"retry-after": "90"}, {}, 1),
+        ({}, [{"error": {"details": [{"retryDelay": "3600s"}]}}], 1),  # Gemini's format
+    ],
+)
+def test_429_is_retried_only_after_a_short_delay(tmp_path, monkeypatch, headers, body, requests):
+    monkeypatch.setenv("GEMINI_API_KEY", "test")
     hits = []
 
     def handler(request):
         hits.append(request)
         if len(hits) < 3:
-            return httpx.Response(429, headers={"retry-after-ms": "1"}, json={"error": {}})
+            return httpx.Response(429, headers=headers, json=body)
         return httpx.Response(200, json=COMPLETION)
 
-    sdk = OpenAI(
-        base_url="http://fake.test/v1",
-        api_key="test",
-        max_retries=5,
-        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
-    )
-    client = Client("openai", Cache(str(tmp_path / "db.sqlite")), NS, sdk=sdk)
-    out = client.chat(model="m", messages=[])
-    assert out["choices"][0]["message"]["content"] == "hi"
-    assert len(hits) == 3
+    sdk = make_sdk("gemini", transport=httpx.MockTransport(handler))
+    client = Client("gemini", Cache(str(tmp_path / "db.sqlite")), NS, sdk=sdk)
+    if requests == 3:
+        assert client.chat(model="m", messages=[])["choices"][0]["message"]["content"] == "hi"
+    else:
+        with pytest.raises(openai.RateLimitError):
+            client.chat(model="m", messages=[])
+    assert len(hits) == requests
 
 
 def test_runs_and_scores(tmp_path):

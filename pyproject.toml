@@ -9,6 +9,8 @@ dependencies = [
     "openai>=1.40",
     "python-dotenv>=1.0",
     "pyyaml>=6.0",
+    "tree-sitter>=0.27.0",
+    "tree-sitter-python>=0.25.0",
 ]
 
 [project.scripts]
@@ -26,7 +28,7 @@ testpaths = ["tests"]
 
 [tool.ruff]
 line-length = 100
-extend-exclude = ["tasks"]
+extend-exclude = ["tasks", "tests/fixtures"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]

@@ -7,7 +7,7 @@ from pathlib import Path
 class AgentResult:
     turns: int = 0
     tokens: int = 0
-    cost: float = 0.0
+    cost: float | None = None  # USD; None if unknown
     finished: bool | None = None  # False if stopped before saying done; None if unknown
     invalid_tool_calls: int = 0  # replies the provider rejected as malformed tool calls
 

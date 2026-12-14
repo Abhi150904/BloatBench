@@ -1,5 +1,6 @@
 import httpx2
 import openai
+import pytest
 from typer.testing import CliRunner
 
 from bloatbench import cli, config
@@ -7,7 +8,7 @@ from bloatbench.adapters.base import AgentResult
 from bloatbench.adapters.model import ModelAgent
 from bloatbench.cache import Cache
 from bloatbench.cli import app
-from bloatbench.runner.sandbox import RunResult
+from bloatbench.runner.sandbox import DockerError, RunResult
 
 runner = CliRunner()
 
@@ -47,12 +48,12 @@ def test_run_logs_the_run(tmp_path, monkeypatch):
 
     assert result.exit_code == 0, result.output
     assert "fail" in result.output and "1 failed" in result.output
-    assert "fail (not finished)  turns=8 tokens=900 invalid_tool_calls=3" in result.output
+    assert "fail (not finished) invalid_tool_calls=3  turns=8 tokens=900 cost=?" in result.output
     assert isinstance(ran[0][1], ModelAgent) and ran[0][1].client.namespace.endswith("/m/1")
     [run] = Cache(db).runs()
     keys = ("agent", "model", "turns", "tokens", "passed", "finished", "invalid_tool_calls")
     assert tuple(run[k] for k in keys) == ("bloatbench", "m", 8, 900, 0, 0, 3)
-    assert "fail (not finished) invalid_tool_calls=3" in runner.invoke(app, ["report"]).output
+    assert run["cost"] is None and run["scores"] == {}  # unknown price; failed runs aren't scored
 
 
 def test_run_rejects_unknown_provider():
@@ -91,8 +92,10 @@ def test_same_attempt_twice_logs_one_row(tmp_path, monkeypatch):
         return RunResult(True, {}, AgentResult(2, 500, finished=True), "1 passed")
 
     monkeypatch.setattr(cli, "run_task", fake_run_task)
+    monkeypatch.setattr(cli, "score", lambda task, files: {"line_ratio": 2.5})
     args = ["run", "tasks/email-validator/python", "--model", "m"]
-    runner.invoke(app, args)
+    assert "line_ratio=2.5" in runner.invoke(app, args).output
+    assert "line_ratio=2.5" in runner.invoke(app, ["report"]).output
     again = runner.invoke(app, args)
     assert again.exit_code == 0
     assert "Attempt 1 is already logged" in again.output and "m#1  pass" in again.output
@@ -100,3 +103,46 @@ def test_same_attempt_twice_logs_one_row(tmp_path, monkeypatch):
 
     runner.invoke(app, [*args, "--attempt", "2"])
     assert [r["attempt"] for r in Cache(db).runs()] == [1, 2]
+
+
+def test_docker_failure_logs_nothing(tmp_path, monkeypatch):
+    db = str(tmp_path / "db.sqlite")
+    monkeypatch.setattr(config, "DB_PATH", db)
+    monkeypatch.setenv("OPENAI_API_KEY", "test")
+
+    def fail(task, agent):
+        raise DockerError("daemon not running")
+
+    monkeypatch.setattr(cli, "run_task", fail)
+    result = runner.invoke(app, ["run", "tasks/email-validator/python", "--model", "m"])
+    assert result.exit_code == 1 and "Docker failed" in result.output
+    assert Cache(db).runs() == []
+
+
+@pytest.mark.parametrize(
+    ("error", "message"),
+    [
+        (RuntimeError("boom"), "RuntimeError: boom"),
+        (openai.APIConnectionError(request=httpx2.Request("POST", "http://x")), "Connection error"),
+        (KeyboardInterrupt(), "Interrupted"),
+    ],
+)
+def test_every_failure_prints_a_message(tmp_path, monkeypatch, error, message):
+    monkeypatch.setattr(config, "DB_PATH", str(tmp_path / "db.sqlite"))
+    monkeypatch.setenv("OPENAI_API_KEY", "test")
+
+    def fail(task, agent):
+        raise error
+
+    monkeypatch.setattr(cli, "run_task", fail)
+    result = runner.invoke(app, ["run", "tasks/email-validator/python", "--model", "m"])
+    assert result.exit_code != 0 and message in result.output
+
+
+def test_missing_key_and_missing_task_print_a_message(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "DB_PATH", str(tmp_path / "db.sqlite"))
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    result = runner.invoke(app, ["run", "tasks/email-validator/python", "--model", "m"])
+    assert result.exit_code == 1 and "OPENAI_API_KEY" in result.output
+    result = runner.invoke(app, ["run", "tasks/nope", "--model", "m"])
+    assert result.exit_code == 1 and "No such file" in result.output

@@ -15,6 +15,7 @@ def test_load_example_task():
     task = load_task(TASKS / "email-validator" / "python")
     assert (task.id, task.type, task.language) == ("email-validator", "simple", "python")
     assert "is_valid_email" in task.prompt
+    assert task.test_command == "python -m pytest -q -p no:cacheprovider"
 
 
 def test_bad_task_yaml_is_rejected(tmp_path):

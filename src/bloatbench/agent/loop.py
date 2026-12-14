@@ -1,10 +1,12 @@
 import json
+import sys
 from collections.abc import Callable
 from pathlib import Path
 
 import openai
 
 from bloatbench.adapters.base import AgentResult
+from bloatbench.config import cost
 
 MAX_TURNS = 8
 TOOL_CALL_RETRIES = 2  # extra tries when the provider rejects a malformed tool call
@@ -74,12 +76,15 @@ def run_loop(
 ) -> AgentResult:
     """Chat with tools until the model stops calling them or MAX_TURNS is reached."""
     messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": prompt}]
-    tokens = invalid = 0
+    tokens = input_tokens = invalid = 0
 
     def result(turns: int, finished: bool) -> AgentResult:
-        return AgentResult(turns, tokens, finished=finished, invalid_tool_calls=invalid)
+        # Everything beyond the input is billed as output, including Gemini's hidden thinking.
+        usd = cost(client.provider, model, input_tokens, tokens - input_tokens)
+        return AgentResult(turns, tokens, usd, finished, invalid)
 
     for turn in range(1, MAX_TURNS + 1):
+        print(f"agent turn {turn}", file=sys.stderr)
         for _ in range(1 + TOOL_CALL_RETRIES):
             try:
                 response = client.chat(model=model, messages=messages, tools=TOOLS)
@@ -94,7 +99,9 @@ def run_loop(
             return result(turn, finished=False)
         if messages[-1] is RETRY_NUDGE:  # valid reply: keep the nudge out of the history
             messages.pop()
-        tokens += (response.get("usage") or {}).get("total_tokens") or 0
+        usage = response.get("usage") or {}
+        tokens += usage.get("total_tokens") or 0
+        input_tokens += usage.get("prompt_tokens") or 0
         msg = response["choices"][0]["message"]
         calls = msg.get("tool_calls") or []
         # Re-send only the standard fields; providers reject the SDK's extra null keys.

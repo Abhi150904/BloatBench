@@ -1,14 +1,21 @@
+import contextlib
 import shutil
 import subprocess
+import sys
 import tempfile
+import uuid
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from bloatbench.adapters.base import Agent, AgentResult
 from bloatbench.tasks.loader import Task
 
 TIMEOUT = 300  # seconds per container
 SKIP_DIRS = {".pytest_cache", "__pycache__", "node_modules", ".git"}  # tool output, not agent code
+
+
+class DockerError(RuntimeError):
+    """Docker itself failed or hung, so there is no result to judge the code by."""
 
 
 @dataclass
@@ -19,21 +26,38 @@ class RunResult:
     test_output: str
 
 
-def docker_run(image: str, workdir: Path, command: str) -> subprocess.CompletedProcess:
+def docker_run(
+    image: str, workdir: Path, command: str, timeout: int = TIMEOUT
+) -> subprocess.CompletedProcess:
     """Run `command` in a fresh container with `workdir` mounted at /work."""
-    # `timeout` inside the container stops runaway code; killing the docker client would not.
+    # `timeout` inside the container stops runaway code. The one on subprocess.run is for a hung
+    # container or daemon; it only stops the docker client, so the container is killed by name.
     # shortcut: container runs as root, so on Linux hosts files it writes are root-owned;
     # pass --user before running on Linux CI.
-    return subprocess.run(
-        ["docker", "run", "--rm", "--network", "none", "--memory", "1g", "--cpus", "1"]
-        + ["--mount", f"type=bind,src={workdir},dst=/work", "-w", "/work"]
-        + [image, "timeout", str(TIMEOUT), "sh", "-c", command],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
+    name = f"bloatbench-{uuid.uuid4().hex}"
+    try:
+        proc = subprocess.run(
+            ["docker", "run", "--rm", "--name", name]
+            + ["--network", "none", "--memory", "1g", "--cpus", "1"]
+            # Files a container leaves behind can be undeletable from a Windows host.
+            + ["-e", "PYTHONDONTWRITEBYTECODE=1"]
+            + ["--mount", f"type=bind,src={workdir},dst=/work", "-w", "/work"]
+            + [image, "timeout", str(timeout), "sh", "-c", command],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout + 30,
+        )
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(subprocess.TimeoutExpired):  # a hung daemon can't kill either
+            subprocess.run(["docker", "kill", name], capture_output=True, timeout=30)
+        raise DockerError("container timed out") from None
+    # 125: docker could not start the container. An unreachable daemon exits 1, like failing tests.
+    if proc.returncode == 125 or proc.stdout.startswith("failed to connect to the docker API"):
+        raise DockerError(proc.stdout.strip())
+    return proc
 
 
 def build_images(dockerfiles: Path) -> None:
@@ -44,22 +68,44 @@ def build_images(dockerfiles: Path) -> None:
         )
 
 
+def read_files(folder: Path) -> dict[str, str]:
+    """Text files under `folder`, as relative path -> text."""
+    files = {}
+    for p in sorted(folder.rglob("*")):
+        if p.is_file() and not SKIP_DIRS.intersection(p.relative_to(folder).parts):
+            try:
+                files[p.relative_to(folder).as_posix()] = p.read_text(encoding="utf-8")
+            except UnicodeDecodeError:
+                pass  # binary output (caches, builds) is not code the agent wrote
+    return files
+
+
+def is_test_file(path: str) -> bool:
+    name = PurePosixPath(path).name
+    return name.startswith("test_") or name.endswith("_test.py") or name == "conftest.py"
+
+
+def run_hidden_tests(
+    task: Task, files: dict[str, str], timeout: int = TIMEOUT
+) -> subprocess.CompletedProcess:
+    """Run the hidden tests on `files`, without the agent's own tests: those must not decide."""
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        for path, text in files.items():
+            if not is_test_file(path):
+                target = Path(tmp) / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(text, encoding="utf-8", newline="\n")
+        shutil.copytree(task.path / "tests", tmp, dirs_exist_ok=True)
+        return docker_run(task.image, Path(tmp), task.test_command, timeout)
+
+
 def run_task(task: Task, agent: Agent) -> RunResult:
-    with tempfile.TemporaryDirectory() as tmp:
-        work, scoring = Path(tmp) / "work", Path(tmp) / "scoring"
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        work = Path(tmp) / "work"
         shutil.copytree(task.path / "starter", work)
         result = agent.run(work, task.prompt)
-
-        files = {}
-        for p in sorted(work.rglob("*")):
-            if p.is_file() and not SKIP_DIRS.intersection(p.relative_to(work).parts):
-                try:
-                    files[p.relative_to(work).as_posix()] = p.read_text(encoding="utf-8")
-                except UnicodeDecodeError:
-                    pass  # binary output (caches, builds) is not code the agent wrote
-
-        # Tests go into a copy, after the agent has exited, so it never sees them.
-        shutil.copytree(work, scoring)
-        shutil.copytree(task.path / "tests", scoring, dirs_exist_ok=True)
-        proc = docker_run(task.image, scoring, task.test_command)
+        files = read_files(work)
+    # Hidden tests run in a separate folder, after the agent has exited, so it never sees them.
+    print("running hidden tests", file=sys.stderr)
+    proc = run_hidden_tests(task, files)
     return RunResult(proc.returncode == 0, files, result, proc.stdout)

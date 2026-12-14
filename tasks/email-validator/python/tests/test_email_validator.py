@@ -25,6 +25,8 @@ INVALID = [
     "user@example-.com",
     "user@example..com",
     "user@.example.com",
+    "user@exa_mple.com",
+    "user@exa mple.com",
     "user@example.c",
     "user@example.c0m",
     "us er@example.com",
