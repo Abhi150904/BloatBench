@@ -11,6 +11,13 @@ from bloatbench.adapters.base import Agent, AgentResult
 from bloatbench.tasks.loader import Task
 
 TIMEOUT = 300  # seconds per container
+# Output the docker client prints itself when it or the daemon fails, before any test runs.
+DAEMON_ERRORS = (
+    "docker:",
+    "error during connect",
+    "Error response from daemon",
+    "failed to connect to the docker API",
+)
 GRACE = 30  # seconds the docker client gets beyond TIMEOUT, and `docker kill` gets in all
 SKIP_DIRS = {".pytest_cache", "__pycache__", "node_modules", ".git"}  # tool output, not agent code
 
@@ -60,10 +67,22 @@ def docker_run(
             raise DockerError("container timed out") from None
         out.seek(0)
         output = out.read()
-    # 125: docker could not start the container. An unreachable daemon exits 1, like failing tests.
-    if returncode == 125 or output.startswith("failed to connect to the docker API"):
+    # 125: docker could not start the container. A daemon error can exit 1, like failing tests.
+    if returncode == 125 or output.startswith(DAEMON_ERRORS):
         raise DockerError(output.strip())
     return subprocess.CompletedProcess(args, returncode, output)
+
+
+def check_docker() -> None:
+    """Raise DockerError unless the Docker daemon answers within a few seconds."""
+    try:
+        # No pipes: a hung client could hold them open (see docker_run).
+        quiet = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+        if subprocess.run(["docker", "info"], timeout=20, **quiet).returncode == 0:
+            return
+    except (OSError, subprocess.TimeoutExpired):  # OSError: no docker command at all
+        pass
+    raise DockerError("Docker is not running")
 
 
 def build_images(dockerfiles: Path) -> None:

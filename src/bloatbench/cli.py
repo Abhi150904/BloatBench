@@ -1,5 +1,6 @@
 import sys
 import traceback
+from fnmatch import fnmatch
 from importlib.metadata import version as pkg_version
 from pathlib import Path
 
@@ -15,13 +16,14 @@ from bloatbench.providers.client import Client, run_namespace
 from bloatbench.runner.sandbox import (
     DockerError,
     build_images,
+    check_docker,
     read_files,
     run_hidden_tests,
     run_task,
 )
 from bloatbench.scoring.scope import scope_check
 from bloatbench.scoring.score import score
-from bloatbench.tasks.loader import load_task
+from bloatbench.tasks.loader import load_task, load_tasks
 
 app = typer.Typer(no_args_is_help=True)
 TASKS = Path("tasks")
@@ -54,6 +56,62 @@ def main():
     sys.stdout.reconfigure(errors="replace")
 
 
+def run_one(task, model: str, provider: str, agent: str, attempt: int, judge: tuple[str, str]):
+    """Run an agent on one task, score a pass and log it, unless the attempt is already logged.
+
+    Returns the logged run, and the end of the test output if the run failed ("" otherwise).
+    """
+    cache = Cache(config.DB_PATH)
+    if agent == "bloatbench":
+        namespace = run_namespace(task.id, task.language, agent, model, attempt)
+        runner = ModelAgent(Client(provider, cache, namespace), model, task.image)
+    else:
+        runner = CommandAgent(agent)
+    if logged := cache.find_run(task.id, task.language, runner.name, model, attempt):
+        typer.echo(f"{task.id}: attempt {attempt} is already logged; use --attempt for a new one.")
+        return logged, ""
+
+    result = run_task(task, runner)
+    scores, removable = score(task, result.files) if result.passed else ({}, {})
+    a = result.agent
+    run_id = cache.add_run(
+        task.id,
+        task.language,
+        runner.name,
+        model,
+        a.turns,
+        a.tokens,
+        a.cost,
+        result.passed,
+        a.finished,
+        a.invalid_tool_calls,
+        attempt,
+        result.test_output[-TEST_OUTPUT:],
+    )
+    cache.add_files(run_id, result.files)
+    unrequested = {}
+    if result.passed:
+        extra, unrequested = scope(cache, judge, run_id, task, result.files)
+        scores |= extra
+    cache.set_scores(run_id, scores, removable, unrequested)
+    logged = cache.find_run(task.id, task.language, runner.name, model, attempt)
+    return logged, "" if result.passed else result.test_output[-SHOWN_OUTPUT:]
+
+
+def failure_message(error: Exception, provider: str, model: str) -> str:
+    """One line on why a run stopped before it was logged. Call it inside `except`."""
+    if isinstance(error, openai.APIStatusError):
+        reason = " ".join(error.response.text.split())  # Gemini puts the real reason in the body
+        return f"{provider} {model}: HTTP {error.status_code}: {reason}"
+    if isinstance(error, DockerError):
+        return f"Docker failed, nothing was logged: {error}"
+    return f"Run failed: {traceback.format_exc(limit=-1)}"
+
+
+INTERRUPTED = "Interrupted. Run the same command again to resume."
+TEST_OUTPUT, SHOWN_OUTPUT = 20_000, 2_000  # characters of hidden-test output saved, printed
+
+
 @app.command()
 def run(
     task_dir: Path,
@@ -71,59 +129,58 @@ def run(
     check_provider(provider, "--provider")
     check_provider(judge_provider, "--judge-provider")
     try:
+        check_docker()  # before any paid call: the hidden tests need Docker
         task = load_task(task_dir)
-        cache = Cache(config.DB_PATH)
-        if agent == "bloatbench":
-            namespace = run_namespace(task.id, task.language, agent, model, attempt)
-            runner = ModelAgent(Client(provider, cache, namespace), model, task.image)
-        else:
-            runner = CommandAgent(agent)
-        if logged := cache.find_run(task.id, task.language, runner.name, model, attempt):
-            typer.echo(f"Attempt {attempt} is already logged; use --attempt for a new one.")
-            typer.echo(run_table([logged]))
-            return
-
-        result = run_task(task, runner)
-        scores, removable = score(task, result.files) if result.passed else ({}, {})
-        a = result.agent
-        run_id = cache.add_run(
-            task.id,
-            task.language,
-            runner.name,
-            model,
-            a.turns,
-            a.tokens,
-            a.cost,
-            result.passed,
-            a.finished,
-            a.invalid_tool_calls,
-            attempt,
+        logged, output = run_one(
+            task, model, provider, agent, attempt, (judge_provider, judge_model)
         )
-        cache.add_files(run_id, result.files)
-        unrequested = {}
-        if result.passed:
-            extra, unrequested = scope(
-                cache, (judge_provider, judge_model), run_id, task, result.files
-            )
-            scores |= extra
-        cache.set_scores(run_id, scores, removable, unrequested)
-        logged = cache.find_run(task.id, task.language, runner.name, model, attempt)
-        typer.echo(run_table([logged]))
-        if not result.passed:
-            typer.echo(result.test_output[-2000:])
-    except openai.APIStatusError as e:
-        reason = " ".join(e.response.text.split())  # Gemini puts the real reason in the body
-        typer.echo(f"{provider} {model}: HTTP {e.status_code}: {reason}", err=True)
-        raise typer.Exit(1) from None
-    except DockerError as e:
-        typer.echo(f"Docker failed, nothing was logged: {e}", err=True)
-        raise typer.Exit(1) from None
     except KeyboardInterrupt:  # Typer exits silently on Ctrl-C
-        typer.echo("Interrupted. Run the same command again to resume.", err=True)
+        typer.echo(INTERRUPTED, err=True)
         raise typer.Exit(130) from None
-    except Exception:
-        typer.echo(f"Run failed: {traceback.format_exc(limit=-1)}", err=True)
+    except Exception as e:
+        typer.echo(failure_message(e, provider, model), err=True)
         raise typer.Exit(1) from None
+    typer.echo(run_table([logged]))
+    if output:
+        typer.echo(output)
+
+
+@app.command("run-all")
+def run_all(
+    model: str = typer.Option(..., help="Model name, as the provider spells it."),
+    provider: str = typer.Option("openai", help=f"One of: {', '.join(config.PROVIDERS)}."),
+    attempt: int = typer.Option(1, help="Attempt number. Repeat it to resume a crashed attempt."),
+    tasks: str = typer.Option("*", help="Only task ids matching this pattern, e.g. 'slug*'."),
+):
+    """Run the built-in agent on every task in turn, then show the report for those runs.
+
+    Attempts already logged are skipped, and a task that errors doesn't stop the others.
+    """
+    check_provider(provider, "--provider")
+    selected = [t for t in load_tasks(TASKS) if fnmatch(t.id, tasks)]
+    if not selected:
+        raise typer.BadParameter(f"no task id matches {tasks!r}", param_hint="--tasks")
+    try:
+        check_docker()  # before any paid call: the hidden tests need Docker
+    except DockerError as e:
+        typer.echo(str(e), err=True)
+        raise typer.Exit(1) from None
+    logged, errors = [], 0
+    for n, task in enumerate(selected, 1):
+        typer.echo(f"[{n}/{len(selected)}] {task.id}/{task.language}", err=True)
+        try:
+            logged.append(run_one(task, model, provider, "bloatbench", attempt, config.JUDGE)[0])
+        except KeyboardInterrupt:
+            typer.echo(INTERRUPTED, err=True)
+            break
+        except Exception as e:
+            errors += 1
+            typer.echo(f"{task.id}: {failure_message(e, provider, model)}", err=True)
+    typer.echo(run_table(logged) if logged else "No runs logged.")
+    if errors:
+        typer.echo(f"{errors} of {len(selected)} tasks stopped with an error.", err=True)
+    if errors or len(logged) + errors < len(selected):  # an error, or Ctrl-C
+        raise typer.Exit(1)
 
 
 @app.command()
@@ -143,6 +200,8 @@ def show(run_id: int):
     typer.echo(run_table([run]) + "\n")
     for name, value in run["scores"].items():
         typer.echo(f"{name:24}{value:g}")
+    if not run["passed"] and run["test_output"]:
+        typer.echo(f"\nHidden test output (end):\n{run['test_output'][-SHOWN_OUTPUT:]}")
 
     files = cache.files(run_id)
     if not files:
@@ -163,7 +222,11 @@ def rescore(
     judge_provider: str = judge_option(0, "--judge-provider", "Provider"),
     judge_model: str = judge_option(1, "--judge-model", "Model"),
 ):
-    """Score every passing run with saved files again, e.g. after the scoring has changed."""
+    """Score every passing run with saved files again, e.g. after the scoring has changed.
+
+    Failed runs with saved files are tested again too; one that now passes is marked passed
+    and scored.
+    """
     check_provider(judge_provider, "--judge-provider")
     cache = Cache(config.DB_PATH)
     # From saved token usage, so a price added after a run was logged now applies to it.
@@ -172,13 +235,19 @@ def rescore(
         ns = run_namespace(r["task"], r["language"], r["agent"], r["model"], r["attempt"])
         if (usd := cache.call_cost(ns, r["model"])) is not None:
             cache.set_cost(r["id"], usd)
-    runs = [r for r in cache.runs() if r["passed"] and cache.files(r["id"])]
+    runs = [r for r in cache.runs() if cache.files(r["id"])]
     try:
         for run in runs:
             typer.echo(f"rescoring run {run['id']}", err=True)
             task, files = load_task(TASKS / run["task"] / run["language"]), cache.files(run["id"])
             # The hidden tests may have changed too; without a pass, nothing would look removable.
-            if run_hidden_tests(task, files).returncode != 0:
+            tests = run_hidden_tests(task, files)
+            if not run["passed"]:
+                cache.set_result(run["id"], tests.returncode == 0, tests.stdout[-TEST_OUTPUT:])
+                if tests.returncode != 0:
+                    continue
+                typer.echo(f"Run {run['id']} now passes the hidden tests: marked passed.")
+            elif tests.returncode != 0:
                 typer.echo(f"Run {run['id']} fails the current hidden tests; scores not changed.")
                 continue
             scores, removable = score(task, files)
@@ -189,7 +258,7 @@ def rescore(
         raise typer.Exit(1) from None
     ids = {r["id"] for r in runs}
     rescored = [r for r in cache.runs() if r["id"] in ids]
-    typer.echo(run_table(rescored) if runs else "No passing runs with saved files.")
+    typer.echo(run_table(rescored) if runs else "No runs with saved files.")
 
 
 @app.command("build-images")

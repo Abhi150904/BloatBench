@@ -1,0 +1,6 @@
+id: paginate
+type: fix-a-bug
+language: python
+image: bloatbench-python
+test_command: python -m pytest -q -p no:cacheprovider
+reference: reference/pagination.py

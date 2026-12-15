@@ -6,7 +6,7 @@ from pathlib import Path
 import openai
 
 from bloatbench.adapters.base import AgentResult
-from bloatbench.config import cost
+from bloatbench.config import MODEL_OPTIONS, cost
 
 MAX_TURNS = 8
 TOOL_CALL_RETRIES = 2  # extra tries when the provider rejects a malformed tool call
@@ -77,6 +77,8 @@ def run_loop(
     """Chat with tools until the model stops calling them or MAX_TURNS is reached."""
     messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": prompt}]
     tokens = input_tokens = invalid = 0
+    # Part of every request, so part of the cache key too.
+    options = MODEL_OPTIONS.get((client.provider, model), {})
 
     def result(turns: int, finished: bool) -> AgentResult:
         # Everything beyond the input is billed as output, including Gemini's hidden thinking.
@@ -87,7 +89,7 @@ def run_loop(
         print(f"agent turn {turn}", file=sys.stderr)
         for _ in range(1 + TOOL_CALL_RETRIES):
             try:
-                response = client.chat(model=model, messages=messages, tools=TOOLS)
+                response = client.chat(model=model, messages=messages, tools=TOOLS, **options)
                 break
             except openai.BadRequestError as e:
                 if e.code != "tool_use_failed":  # Groq's code for a malformed tool call

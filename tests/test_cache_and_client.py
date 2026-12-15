@@ -58,6 +58,14 @@ def test_resumed_attempt_replays_by_turn_even_if_tool_output_changed(tmp_path):
     assert attempt("new sys", "1 passed in 0.28s") == 2  # prompt changed: no stale replies
 
 
+def test_request_options_are_part_of_the_cache_key(tmp_path):
+    cache, sdk = Cache(str(tmp_path / "db.sqlite")), FakeSDK()
+    request = {"model": "m", "messages": [{"role": "user", "content": "hi"}]}
+    for options in ({}, {"reasoning_effort": "none"}, {"reasoning_effort": "none"}):
+        Client("openai", cache, "ns", sdk).chat(**request, **options)
+    assert sdk.calls == 2  # the option changed the request once; the repeat was replayed
+
+
 def test_cache_survives_reopen(tmp_path):
     path = str(tmp_path / "db.sqlite")
     Client("openai", Cache(path), NS, sdk=FakeSDK()).chat(model="m", messages=[])

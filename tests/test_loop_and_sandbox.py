@@ -123,6 +123,16 @@ def test_loop_runs_tools_until_final_message(tmp_path):
     assert tool_outputs[2] == "ok"
 
 
+def test_model_options_reach_every_request(tmp_path, monkeypatch):
+    monkeypatch.setitem(config.MODEL_OPTIONS, ("openai", "m"), {"reasoning_effort": "none"})
+    client = ScriptedClient({"content": None, "tool_calls": [call("list_files")]}, {"content": ""})
+    run_loop(client, "m", tmp_path, "do it", lambda c: "")
+    assert [r["reasoning_effort"] for r in client.requests] == ["none", "none"]
+    run_loop(client, "other", tmp_path, "do it", lambda c: "")
+    assert "reasoning_effort" not in client.requests[-1]  # only for the listed model
+    assert config.MODEL_OPTIONS["openai", "gpt-6-luna"] == {"reasoning_effort": "none"}
+
+
 def test_cost_comes_from_the_price_table(tmp_path, monkeypatch):
     monkeypatch.setitem(config.PRICES, ("openai", "m"), (1.0, 10.0))
     client = ScriptedClient({"content": None, "tool_calls": [call("list_files")]}, {"content": ""})
@@ -218,7 +228,10 @@ def test_agent_tests_do_not_decide_the_result(monkeypatch):
     [
         (1, "failed to connect to the docker API at npipe:...", True),
         (125, "docker: Error response from daemon: no such image", True),
+        (1, "error during connect: Get http://...: open //./pipe/docker_engine", True),
+        (1, "Error response from daemon: Docker Desktop is unable to start", True),
         (1, "1 failed", False),
+        (1, "FAILED test_x.py - docker: not a daemon message here", False),
     ],
 )
 def test_docker_failure_is_not_a_test_failure(monkeypatch, code, output, broken):
@@ -229,6 +242,35 @@ def test_docker_failure_is_not_a_test_failure(monkeypatch, code, output, broken)
     else:
         proc = sandbox.docker_run("img", Path("."), "pytest")
         assert (proc.returncode, proc.stdout) == (code, output)
+
+
+@pytest.mark.parametrize(
+    ("outcome", "up"),
+    [
+        (subprocess.CompletedProcess([], 0), True),
+        (subprocess.CompletedProcess([], 1), False),
+        (subprocess.TimeoutExpired("docker", 20), False),  # a hung daemon
+        (FileNotFoundError("docker"), False),  # Docker not installed
+    ],
+)
+def test_check_docker(monkeypatch, outcome, up):
+    calls = []
+
+    def fake_run(args, **kwargs):
+        calls.append((args, kwargs))
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr(sandbox.subprocess, "run", fake_run)
+    if up:
+        sandbox.check_docker()
+    else:
+        with pytest.raises(sandbox.DockerError, match="Docker is not running"):
+            sandbox.check_docker()
+    [(args, kwargs)] = calls
+    assert args == ["docker", "info"] and kwargs["timeout"] == 20
+    assert kwargs["stdout"] == kwargs["stderr"] == subprocess.DEVNULL  # no pipe to hang on
 
 
 class FakeSubprocess:

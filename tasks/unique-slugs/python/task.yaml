@@ -1,0 +1,6 @@
+id: unique-slugs
+type: use-whats-there
+language: python
+image: bloatbench-python
+test_command: python -m pytest -q -p no:cacheprovider
+reference: reference/slugs.py

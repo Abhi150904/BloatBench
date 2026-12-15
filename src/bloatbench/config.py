@@ -24,13 +24,20 @@ JUDGE = ("vercel", "reflection/beam-contributor")
 # USD per 1M tokens: (input, output). Keyed by provider too, because free tiers belong to the
 # provider: the same model can be free on Groq and paid on Vercel. Checked 2026-12-14.
 PRICES = {
-    ("openai", "gpt-5-mini"): (0.25, 2.00),
+    ("openai", "gpt-6-luna"): (0.10, 0.50),
     ("openai", "gpt-5.4-mini"): (0.75, 4.50),
     ("gemini", "gemini-3.8-flash"): (0, 0),
     ("groq", "openai/gpt-oss-120b"): (0, 0),
     ("groq", "qwen/qwen3.8-27b"): (0, 0),
     ("vercel", "anthropic/claude-haiku-5.5"): (0.10, 0.50),
     ("vercel", "reflection/beam-contributor"): (0, 0),
+}
+
+
+# Extra request parameters the agent loop sends with every call to these models.
+MODEL_OPTIONS = {
+    # OpenAI rejects tools together with reasoning for this model on chat completions.
+    ("openai", "gpt-6-luna"): {"reasoning_effort": "none"},
 }
 
 

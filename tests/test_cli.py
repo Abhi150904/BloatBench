@@ -12,6 +12,7 @@ from bloatbench.cache import Cache
 from bloatbench.cli import app
 from bloatbench.providers.client import run_namespace
 from bloatbench.runner.sandbox import DockerError, RunResult
+from bloatbench.tasks.loader import load_tasks
 
 runner = CliRunner()
 
@@ -90,21 +91,62 @@ def test_show_without_files_or_run(cache):
     assert missing.exit_code != 0 and "no run 99" in missing.output
 
 
-def test_rescore_covers_passing_runs_with_files(cache, monkeypatch):
+def test_rescore_retests_runs_with_files(cache, monkeypatch):
     good, outdated = log_run(cache, "good"), log_run(cache, "outdated", files={"bad.py": ""})
-    failed, old = log_run(cache, "failed", passed=False), log_run(cache, "old", files={})
-    for run_id in (good, outdated, failed, old):
+    old = log_run(cache, "old", files={})
+    fixed = log_run(cache, "fixed", passed=False, test_output="1 failed")
+    broken = log_run(cache, "broken", passed=False, files={"bad.py": ""}, test_output="old")
+    for run_id in (good, outdated, old):
         cache.set_scores(run_id, {"line_ratio": 1}, {})
 
-    def hidden_tests(task, files):  # they changed since "outdated" passed
-        return subprocess.CompletedProcess([], int("bad.py" in files), "")
+    def hidden_tests(task, files):  # they changed since these runs were logged
+        bad = "bad.py" in files
+        return subprocess.CompletedProcess([], int(bad), "1 failed" if bad else "9 passed")
 
     monkeypatch.setattr(cli, "run_hidden_tests", hidden_tests)
     monkeypatch.setattr(cli, "score", lambda task, files: ({"line_ratio": 2}, {"extra.py": [1]}))
     result = runner.invoke(app, ["rescore"])
     assert result.exit_code == 0 and "Run 2 fails the current hidden tests" in result.output
-    assert [r["scores"]["line_ratio"] for r in cache.runs()] == [2, 1, 1, 1]
+    assert f"Run {fixed} now passes the hidden tests: marked passed." in result.output
+    assert f"Run {broken} now" not in result.output
+    runs = {r["id"]: r for r in cache.runs()}
+    assert {i: r["scores"].get("line_ratio") for i, r in runs.items()} == {
+        good: 2,
+        outdated: 1,  # a pass that now fails keeps its scores
+        old: 1,  # no saved files: not tested
+        fixed: 2,
+        broken: None,
+    }
+    assert runs[fixed]["passed"] and runs[fixed]["test_output"] == "9 passed"
+    assert not runs[broken]["passed"] and runs[broken]["test_output"] == "1 failed"
     assert cache.marked_lines(good, "removable") == {"extra.py": [1]}
+
+
+def test_show_prints_the_test_output_of_a_failed_run(cache):
+    failed = log_run(cache, "m", passed=False, test_output="E   assert False\n1 failed")
+    passed = log_run(cache, "m2", test_output="9 passed")
+    assert (
+        "Hidden test output (end):\nE   assert False\n1 failed"
+        in runner.invoke(app, ["show", str(failed)]).output
+    )
+    assert "Hidden test output" not in runner.invoke(app, ["show", str(passed)]).output
+
+
+def test_run_and_run_all_stop_before_any_call_without_docker(cache, monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "test")
+
+    def no_docker():
+        raise DockerError("Docker is not running")
+
+    def must_not_run(task, agent):
+        raise AssertionError("the agent ran")
+
+    monkeypatch.setattr(cli, "check_docker", no_docker)
+    monkeypatch.setattr(cli, "run_task", must_not_run)
+    for args in (["run", "tasks/slugify/python"], ["run-all", "--tasks", "slug*"]):
+        result = runner.invoke(app, [*args, "--model", "m"])
+        assert result.exit_code == 1 and "Docker is not running" in result.output
+    assert cache.runs() == []
 
 
 def test_rescore_stops_when_docker_fails(cache, monkeypatch):
@@ -144,6 +186,7 @@ def test_run_logs_the_run(tmp_path, monkeypatch):
     assert tuple(run[k] for k in keys) == ("bloatbench", "m", 8, 900, 0, 0, 3)
     assert Cache(db).files(run["id"]) == {"a.py": "x"}
     assert run["cost"] is None and run["scores"] == {}  # unknown price; failed runs aren't scored
+    assert run["test_output"] == "1 failed"  # saved for `bloatbench show`
 
 
 def test_run_rejects_unknown_provider():
@@ -187,7 +230,7 @@ def test_same_attempt_twice_logs_one_row(tmp_path, monkeypatch):
     assert "2.50" in runner.invoke(app, args).output
     again = runner.invoke(app, args)
     assert again.exit_code == 0
-    assert "Attempt 1 is already logged" in again.output and "2.50" in again.output
+    assert "attempt 1 is already logged" in again.output and "2.50" in again.output
     assert len(ran) == 1 and len(Cache(db).runs()) == 1
 
     runner.invoke(app, [*args, "--attempt", "2"])
@@ -251,10 +294,54 @@ def test_rescore_prices_runs_from_saved_usage(cache, monkeypatch):
     cache.put_call("judge", "scope/email-validator/python/1", "groq", {}, {"usage": usage})
     monkeypatch.setitem(config.PRICES, ("groq", "free-model"), (0, 0))
     monkeypatch.setitem(config.PRICES, ("groq", "paid"), (1.0, 10.0))  # $ per 1M tokens
-    monkeypatch.setattr(cli, "run_hidden_tests", lambda t, f: subprocess.CompletedProcess([], 1))
+    failing = subprocess.CompletedProcess([], 1, "1 failed")
+    monkeypatch.setattr(cli, "run_hidden_tests", lambda t, f: failing)
 
     assert runner.invoke(app, ["rescore"]).exit_code == 0
     costs = {r["id"]: r["cost"] for r in cache.runs()}
     # 2 calls of 1000 input + 500 output tokens; failed runs are priced too; the judge's call
     # (another namespace) is not the agent's.
     assert costs == {free: 0, unpriced: 0.25, failed: pytest.approx(0.012), no_calls: 0.5}
+
+
+def test_run_all_skips_logged_keeps_going_and_reports(cache, monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", "test")  # clients are built, never called
+    ids = [t.id for t in load_tasks(cli.TASKS)]
+    already = cache.add_run("slugify", "python", "bloatbench", "m", 3, 30, 0, True, attempt=1)
+    ran = []
+
+    def fake_run_task(task, agent):
+        ran.append(task.id)
+        if task.id == "retry":
+            raise RuntimeError("agent crashed")
+        passed = task.id != "paginate"
+        return RunResult(passed, {"a.py": "x"}, AgentResult(2, 100, 0.0, True), "1 failed")
+
+    monkeypatch.setattr(cli, "run_task", fake_run_task)
+    monkeypatch.setattr(cli, "score", lambda task, files: ({"line_ratio": 2}, {}))
+    result = runner.invoke(app, ["run-all", "--provider", "groq", "--model", "m"])
+
+    assert ran == [i for i in ids if i != "slugify"]  # every task in order, the logged one skipped
+    assert result.exit_code == 1
+    assert "retry: Run failed:" in result.output and "RuntimeError: agent crashed" in result.output
+    assert "1 of 10 tasks stopped with an error." in result.output
+    table = result.output[result.output.index("id  task") :].splitlines()
+    rows = [row.split() for row in table if "/python " in row]  # stderr lines are mixed in
+    assert [row[1] for row in rows] == [f"{i}/python" for i in ids if i != "retry"]
+    assert [row[0] for row in rows if row[1] == "slugify/python"] == [str(already)]  # not rerun
+    logged = {r["task"]: r for r in cache.runs()}
+    assert len(logged) == 9 and not logged["paginate"]["passed"] and "retry" not in logged
+
+
+def test_run_all_pattern(cache, monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "test")
+    ran = []
+    result = RunResult(True, {}, AgentResult(1, 10, 0.0, True), "")
+    monkeypatch.setattr(cli, "run_task", lambda task, agent: ran.append(task.id) or result)
+    monkeypatch.setattr(cli, "score", lambda task, files: ({}, {}))
+    args = ["run-all", "--model", "m", "--attempt", "2", "--tasks", "*slug*"]
+    assert runner.invoke(app, args).exit_code == 0
+    assert ran == ["slugify", "unique-slugs"]
+    assert {r["attempt"] for r in cache.runs()} == {2}
+    nothing = runner.invoke(app, ["run-all", "--model", "m", "--tasks", "nope*"])
+    assert nothing.exit_code != 0 and "no task id matches 'nope*'" in nothing.output

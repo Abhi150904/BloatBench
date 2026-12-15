@@ -28,6 +28,7 @@ CREATE TABLE IF NOT EXISTS runs (
     passed INTEGER,
     finished INTEGER,  -- 1: agent said it was done, 0: stopped early, NULL: unknown
     invalid_tool_calls INTEGER,
+    test_output TEXT,  -- the end of the hidden tests' output
     created_at TEXT DEFAULT CURRENT_TIMESTAMP
 );
 CREATE TABLE IF NOT EXISTS scores (
@@ -112,11 +113,13 @@ class Cache:
         finished: bool | None = None,
         invalid_tool_calls: int = 0,
         attempt: int | None = None,
+        test_output: str | None = None,
     ) -> int:
         with self.db:
             cur = self.db.execute(
                 "INSERT INTO runs (task, language, agent, model, turns, tokens, cost, passed,"
-                " finished, invalid_tool_calls, attempt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " finished, invalid_tool_calls, attempt, test_output)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     task,
                     language,
@@ -129,9 +132,18 @@ class Cache:
                     finished,
                     invalid_tool_calls,
                     attempt,
+                    test_output,
                 ),
             )
         return cur.lastrowid
+
+    def set_result(self, run_id: int, passed: bool, test_output: str) -> None:
+        """Record a new hidden-test result for a run, e.g. after the hidden tests changed."""
+        with self.db:
+            self.db.execute(
+                "UPDATE runs SET passed = ?, test_output = ? WHERE id = ?",
+                (passed, test_output, run_id),
+            )
 
     def add_files(self, run_id: int, files: dict[str, str]) -> None:
         with self.db:
