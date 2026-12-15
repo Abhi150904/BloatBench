@@ -152,7 +152,8 @@ def test_429_is_retried_only_after_a_short_delay(tmp_path, monkeypatch, headers,
 def test_runs_and_scores(tmp_path):
     cache = Cache(str(tmp_path / "db.sqlite"))
     run_id = cache.add_run("email-validator", "python", "fake", "m", 3, 1200, 0.001, True)
-    cache.add_scores(run_id, {"line_ratio": 1.5, "bloat": 20})
+    cache.set_scores(run_id, {"line_ratio": 9, "old_score": 1}, {})
+    cache.set_scores(run_id, {"line_ratio": 1.5, "bloat": 20}, {})  # replaces, doesn't merge
     [run] = cache.runs()
     assert run["task"] == "email-validator" and run["passed"] == 1
     assert run["scores"] == {"line_ratio": 1.5, "bloat": 20}
@@ -168,6 +169,19 @@ CREATE TABLE runs (id INTEGER PRIMARY KEY, task TEXT NOT NULL, language TEXT NOT
 INSERT INTO runs (task, language, agent, model, turns, tokens, cost, passed)
     VALUES ('email-validator', 'python', 'bloatbench', 'old', 8, 60992, 0, 1);
 """
+
+
+def test_files_and_marked_lines(tmp_path):
+    cache = Cache(str(tmp_path / "db.sqlite"))
+    run_id = cache.add_run("email-validator", "python", "fake", "m", 1, 1, 0, True)
+    files = {"a.py": "x = 'é'\n", "pkg/b.py": ""}
+    cache.add_files(run_id, files)
+    cache.set_scores(run_id, {}, {"pkg/b.py": [9]}, {"pkg/b.py": [8]})
+    cache.set_scores(run_id, {}, {"a.py": [1]}, {"a.py": [2, 3]})
+    assert cache.files(run_id) == files
+    assert cache.marked_lines(run_id, "removable") == {"a.py": [1]}  # old marks are gone
+    assert cache.marked_lines(run_id, "unrequested") == {"a.py": [2, 3]}
+    assert cache.files(run_id + 1) == {}
 
 
 def test_attempt_is_unique_per_task_agent_model(tmp_path):

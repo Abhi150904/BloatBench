@@ -26,12 +26,18 @@ def _refuse_long_waits(response) -> None:
         response.headers["x-should-retry"] = "false"  # the SDK obeys this header
 
 
-def make_sdk(provider: str, transport=None) -> OpenAI:
+def make_sdk(provider: str, transport=None, timeout: float = 600, max_retries: int = 5) -> OpenAI:
     cfg = PROVIDERS[provider]
     key = os.environ[cfg["key_env"]] if cfg["key_env"] else "unused"
     # The SDK retries 429s (and 5xx) itself with exponential backoff, honoring Retry-After.
     http = DefaultHttpxClient(transport=transport, event_hooks={"response": [_refuse_long_waits]})
-    return OpenAI(base_url=cfg["base_url"], api_key=key, max_retries=5, http_client=http)
+    return OpenAI(
+        base_url=cfg["base_url"],
+        api_key=key,
+        timeout=timeout,
+        max_retries=max_retries,
+        http_client=http,
+    )
 
 
 def run_namespace(task: str, language: str, agent: str, model: str, attempt: int) -> str:

@@ -20,4 +20,6 @@
 
 (class_definition name: (identifier) @class)
 
+(comment) @comment
+
 (module (_) @block)

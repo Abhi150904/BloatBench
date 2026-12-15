@@ -9,6 +9,7 @@ dependencies = [
     "openai>=1.40",
     "python-dotenv>=1.0",
     "pyyaml>=6.0",
+    "rich>=13.8",
     "tree-sitter>=0.27.0",
     "tree-sitter-python>=0.25.0",
 ]

@@ -2,6 +2,7 @@ import sys
 from pathlib import PurePosixPath
 
 from bloatbench.parsing.parser import captures
+from bloatbench.runner.sandbox import is_test_file
 
 
 def _names(files: dict[str, str], capture: str) -> set[str]:
@@ -21,8 +22,11 @@ def extra_scores(agent: dict[str, str], reference: dict[str, str]) -> dict[str, 
     )
     imports = agent_imports - reference_imports - local
     stdlib = imports & sys.stdlib_module_names
+    new_files = agent.keys() - reference.keys()
+    new_test_files = {path for path in new_files if is_test_file(path)}
     return {
-        "new_files": len(agent.keys() - reference.keys()),
+        "new_files": len(new_files - new_test_files),
+        "new_test_files": len(new_test_files),
         "new_stdlib_imports": len(stdlib),
         "new_third_party_imports": len(imports - stdlib),
         "new_classes": len(_names(agent, "class") - _names(reference, "class")),

@@ -11,6 +11,7 @@ from bloatbench.adapters.base import Agent, AgentResult
 from bloatbench.tasks.loader import Task
 
 TIMEOUT = 300  # seconds per container
+GRACE = 30  # seconds the docker client gets beyond TIMEOUT, and `docker kill` gets in all
 SKIP_DIRS = {".pytest_cache", "__pycache__", "node_modules", ".git"}  # tool output, not agent code
 
 
@@ -30,34 +31,39 @@ def docker_run(
     image: str, workdir: Path, command: str, timeout: int = TIMEOUT
 ) -> subprocess.CompletedProcess:
     """Run `command` in a fresh container with `workdir` mounted at /work."""
-    # `timeout` inside the container stops runaway code. The one on subprocess.run is for a hung
-    # container or daemon; it only stops the docker client, so the container is killed by name.
+    # `timeout` inside the container stops runaway code. The wait below is for a hung container
+    # or daemon: the container is killed by name, then the docker client itself.
+    # Output goes to a file, not a pipe: on Windows a pipe a child process still holds open
+    # makes reading it wait forever, even after the timeout.
     # shortcut: container runs as root, so on Linux hosts files it writes are root-owned;
     # pass --user before running on Linux CI.
     name = f"bloatbench-{uuid.uuid4().hex}"
-    try:
-        proc = subprocess.run(
-            ["docker", "run", "--rm", "--name", name]
-            + ["--network", "none", "--memory", "1g", "--cpus", "1"]
-            # Files a container leaves behind can be undeletable from a Windows host.
-            + ["-e", "PYTHONDONTWRITEBYTECODE=1"]
-            + ["--mount", f"type=bind,src={workdir},dst=/work", "-w", "/work"]
-            + [image, "timeout", str(timeout), "sh", "-c", command],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout + 30,
-        )
-    except subprocess.TimeoutExpired:
-        with contextlib.suppress(subprocess.TimeoutExpired):  # a hung daemon can't kill either
-            subprocess.run(["docker", "kill", name], capture_output=True, timeout=30)
-        raise DockerError("container timed out") from None
+    args = (
+        ["docker", "run", "--rm", "--name", name]
+        + ["--network", "none", "--memory", "1g", "--cpus", "1"]
+        # Files a container leaves behind can be undeletable from a Windows host.
+        + ["-e", "PYTHONDONTWRITEBYTECODE=1"]
+        + ["--mount", f"type=bind,src={workdir},dst=/work", "-w", "/work"]
+        + [image, "timeout", str(timeout), "sh", "-c", command]
+    )
+    with tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace") as out:
+        client = subprocess.Popen(args, stdout=out, stderr=subprocess.STDOUT)
+        try:
+            returncode = client.wait(timeout=timeout + GRACE)
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(subprocess.TimeoutExpired):  # a hung daemon can't kill either
+                kill = ["docker", "kill", name]
+                subprocess.run(
+                    kill, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=GRACE
+                )
+            client.kill()
+            raise DockerError("container timed out") from None
+        out.seek(0)
+        output = out.read()
     # 125: docker could not start the container. An unreachable daemon exits 1, like failing tests.
-    if proc.returncode == 125 or proc.stdout.startswith("failed to connect to the docker API"):
-        raise DockerError(proc.stdout.strip())
-    return proc
+    if returncode == 125 or output.startswith("failed to connect to the docker API"):
+        raise DockerError(output.strip())
+    return subprocess.CompletedProcess(args, returncode, output)
 
 
 def build_images(dockerfiles: Path) -> None:

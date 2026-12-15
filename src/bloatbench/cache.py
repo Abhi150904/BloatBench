@@ -1,6 +1,8 @@
 import json
 import sqlite3
 
+from bloatbench.config import cost
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS api_calls (
     key TEXT PRIMARY KEY,
@@ -34,6 +36,14 @@ CREATE TABLE IF NOT EXISTS scores (
     value REAL,
     PRIMARY KEY (run_id, name)
 );
+CREATE TABLE IF NOT EXISTS run_files (
+    run_id INTEGER NOT NULL REFERENCES runs(id),
+    path TEXT NOT NULL,
+    text TEXT NOT NULL,
+    removable TEXT,  -- JSON lists of line numbers, set by scoring
+    unrequested TEXT,
+    PRIMARY KEY (run_id, path)
+);
 """
 # Created after the column migration: older dbs have no attempt column until then.
 INDEXES = """
@@ -42,7 +52,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS runs_attempt ON runs (task, language, agent, m
 
 
 class Cache:
-    """SQLite store for API calls, runs and scores. Every write commits at once."""
+    """SQLite store for API calls, runs, their files and scores. Every write commits at once."""
 
     def __init__(self, path: str):
         self.db = sqlite3.connect(path)
@@ -123,12 +133,64 @@ class Cache:
             )
         return cur.lastrowid
 
-    def add_scores(self, run_id: int, scores: dict[str, float]) -> None:
+    def add_files(self, run_id: int, files: dict[str, str]) -> None:
         with self.db:
             self.db.executemany(
-                "INSERT OR REPLACE INTO scores (run_id, name, value) VALUES (?, ?, ?)",
+                "INSERT INTO run_files (run_id, path, text) VALUES (?, ?, ?)",
+                [(run_id, path, text) for path, text in files.items()],
+            )
+
+    def files(self, run_id: int) -> dict[str, str]:
+        rows = self.db.execute("SELECT path, text FROM run_files WHERE run_id = ?", (run_id,))
+        return {r["path"]: r["text"] for r in rows}
+
+    def marked_lines(self, run_id: int, mark: str) -> dict[str, list[int]]:
+        """Line numbers per file that scoring marked "removable" or "unrequested"."""
+        assert mark in ("removable", "unrequested")  # it goes into the SQL as a column name
+        rows = self.db.execute(
+            f"SELECT path, {mark} FROM run_files WHERE run_id = ? AND {mark} IS NOT NULL",
+            (run_id,),
+        )
+        return {r["path"]: json.loads(r[mark]) for r in rows}
+
+    def set_scores(
+        self,
+        run_id: int,
+        scores: dict[str, float],
+        removable: dict[str, list[int]],
+        unrequested: dict[str, list[int]] | None = None,
+    ) -> None:
+        """Save a run's scores and marked line numbers, replacing any earlier ones."""
+        with self.db:
+            self.db.execute("DELETE FROM scores WHERE run_id = ?", (run_id,))
+            self.db.executemany(
+                "INSERT INTO scores (run_id, name, value) VALUES (?, ?, ?)",
                 [(run_id, name, value) for name, value in scores.items()],
             )
+            self.db.execute(
+                "UPDATE run_files SET removable = NULL, unrequested = NULL WHERE run_id = ?",
+                (run_id,),
+            )
+            for mark, marked in (("removable", removable), ("unrequested", unrequested or {})):
+                self.db.executemany(
+                    f"UPDATE run_files SET {mark} = ? WHERE run_id = ? AND path = ?",
+                    [(json.dumps(lines), run_id, path) for path, lines in marked.items()],
+                )
+
+    def call_cost(self, namespace: str, model: str) -> float | None:
+        """USD for the calls saved in `namespace`; None without calls or a price."""
+        rows = self.db.execute(
+            "SELECT provider, SUM(prompt_tokens), SUM(total_tokens) FROM api_calls"
+            " WHERE namespace = ? GROUP BY provider",
+            (namespace,),
+        )
+        # As in the agent loop: everything beyond the input is billed as output.
+        costs = [cost(provider, model, p or 0, (t or 0) - (p or 0)) for provider, p, t in rows]
+        return None if not costs or None in costs else sum(costs)
+
+    def set_cost(self, run_id: int, usd: float | None) -> None:
+        with self.db:
+            self.db.execute("UPDATE runs SET cost = ? WHERE id = ?", (usd, run_id))
 
     def find_run(
         self, task: str, language: str, agent: str, model: str, attempt: int

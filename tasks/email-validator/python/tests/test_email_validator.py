@@ -32,6 +32,8 @@ INVALID = [
     "us er@example.com",
     "user@example.com ",
     "user@example.com\n",
+    "a\n@b.co",
+    "a@b\n.co",
     "user!@example.com",
 ]
 

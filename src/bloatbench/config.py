@@ -18,6 +18,9 @@ PROVIDERS = {
     "ollama": {"base_url": "http://localhost:11434/v1", "key_env": None},
 }
 
+# (provider, model) for the scope check. Give it a PRICES entry, or its cost is left out.
+JUDGE = ("vercel", "reflection/beam-contributor")
+
 # USD per 1M tokens: (input, output). Keyed by provider too, because free tiers belong to the
 # provider: the same model can be free on Groq and paid on Vercel. Checked 2026-12-14.
 PRICES = {
@@ -25,6 +28,9 @@ PRICES = {
     ("openai", "gpt-5.4-mini"): (0.75, 4.50),
     ("gemini", "gemini-3.8-flash"): (0, 0),
     ("groq", "openai/gpt-oss-120b"): (0, 0),
+    ("groq", "qwen/qwen3.8-27b"): (0, 0),
+    ("vercel", "anthropic/claude-haiku-5.5"): (0.10, 0.50),
+    ("vercel", "reflection/beam-contributor"): (0, 0),
 }
 
 

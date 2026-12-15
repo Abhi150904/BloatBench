@@ -1,6 +1,9 @@
 import json
+import re
 import shutil
 import subprocess
+import sys
+import time
 from pathlib import Path
 
 import httpx2
@@ -126,7 +129,9 @@ def test_cost_comes_from_the_price_table(tmp_path, monkeypatch):
     result = run_loop(client, "m", tmp_path, "do it", lambda c: "")
     assert result.cost == pytest.approx((12 * 1 + 8 * 10) / 1_000_000)  # 2 turns of 6 in, 4 out
     assert run_loop(client, "unlisted", tmp_path, "do it", lambda c: "").cost is None
-    assert config.cost("groq", "openai/gpt-oss-120b", 1000, 1000) == 0
+    for model in ("openai/gpt-oss-120b", "qwen/qwen3.8-27b"):
+        assert config.cost("groq", model, 1000, 1000) == 0
+    assert config.cost(*config.JUDGE, 1000, 1000) == 0  # a missing price would be None
 
 
 def test_loop_stops_after_max_turns(tmp_path):
@@ -217,54 +222,96 @@ def test_agent_tests_do_not_decide_the_result(monkeypatch):
     ],
 )
 def test_docker_failure_is_not_a_test_failure(monkeypatch, code, output, broken):
-    proc = subprocess.CompletedProcess([], code, output)
-    monkeypatch.setattr(sandbox.subprocess, "run", lambda *a, **k: proc)
+    FakeSubprocess(monkeypatch, output, code)
     if broken:
         with pytest.raises(sandbox.DockerError):
             sandbox.docker_run("img", Path("."), "pytest")
     else:
-        assert sandbox.docker_run("img", Path("."), "pytest") is proc
+        proc = sandbox.docker_run("img", Path("."), "pytest")
+        assert (proc.returncode, proc.stdout) == (code, output)
 
 
 class FakeSubprocess:
-    """Fake subprocess.run: records calls; `docker run` gives `outcome`, returned or raised."""
+    """Fakes `docker run` (Popen: writes `output`, exits `code`, or never exits if `hang`)
+    and `docker kill` (run). Records the commands in `calls`."""
 
-    def __init__(self, monkeypatch, outcome):
-        self.calls = []
-        self.outcome = outcome
+    def __init__(self, monkeypatch, output="", code=0, hang=False):
+        self.calls, self.output, self.code, self.hang = [], output, code, hang
+        self.killed = False
+        monkeypatch.setattr(sandbox.subprocess, "Popen", self.popen)
         monkeypatch.setattr(sandbox.subprocess, "run", self.run)
 
+    def popen(self, args, stdout, **kwargs):
+        self.calls.append(args)
+        stdout.write(self.output)
+        return self
+
+    def wait(self, timeout):
+        self.timeout = timeout
+        if self.hang:
+            raise subprocess.TimeoutExpired("docker", timeout)
+        return self.code
+
+    def kill(self):
+        self.killed = True
+
     def run(self, args, **kwargs):
-        self.calls.append((args, kwargs))
-        if args[1] == "run" and isinstance(self.outcome, Exception):
-            raise self.outcome
-        return self.outcome
+        self.calls.append(args)
 
 
 def test_container_is_named_limited_and_writes_no_bytecode(monkeypatch):
-    fake = FakeSubprocess(monkeypatch, subprocess.CompletedProcess([], 0, "ok"))
+    fake = FakeSubprocess(monkeypatch, "ok")
     sandbox.docker_run("img", Path("."), "pytest", timeout=10)
     sandbox.docker_run("img", Path("."), "pytest", timeout=10)
-    (args, kwargs), (other_args, _) = fake.calls
+    args, other_args = fake.calls
     assert args[args.index("-e") + 1] == "PYTHONDONTWRITEBYTECODE=1"
-    assert args[-5:] == ["timeout", "10", "sh", "-c", "pytest"] and kwargs["timeout"] == 40
+    assert args[-5:] == ["timeout", "10", "sh", "-c", "pytest"] and fake.timeout == 40
     name = args.index("--name") + 1
     assert args[name] != other_args[name]
 
 
 def test_hung_container_is_killed(monkeypatch):
-    fake = FakeSubprocess(monkeypatch, subprocess.TimeoutExpired("docker", 40))
+    fake = FakeSubprocess(monkeypatch, hang=True)
     with pytest.raises(sandbox.DockerError, match="container timed out"):
         sandbox.docker_run("img", Path("."), "pytest", timeout=10)
-    (run_args, _), (kill_args, _) = fake.calls
+    run_args, kill_args = fake.calls
     assert kill_args == ["docker", "kill", run_args[run_args.index("--name") + 1]]
+    assert fake.killed  # the docker client too, not just the container
+
+
+# A fake `docker run` that never finishes and starts a child holding its output open: with a
+# pipe for output, Windows would wait for that child even after the timeout.
+SLOW_DOCKER = (
+    "import subprocess, sys, time;"
+    "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(15)']);"
+    "time.sleep(15)"
+)
+
+
+def test_timeout_does_not_wait_for_a_child_holding_the_output(monkeypatch):
+    real_popen, clients, kills = subprocess.Popen, [], []
+
+    def slow_docker(args, **kwargs):
+        clients.append((args, real_popen([sys.executable, "-c", SLOW_DOCKER], **kwargs)))
+        return clients[-1][1]
+
+    monkeypatch.setattr(sandbox.subprocess, "Popen", slow_docker)
+    monkeypatch.setattr(sandbox.subprocess, "run", lambda args, **kwargs: kills.append(args))
+    monkeypatch.setattr(sandbox, "GRACE", 1)
+    start = time.monotonic()
+    with pytest.raises(sandbox.DockerError, match="container timed out"):
+        sandbox.docker_run("img", Path("."), "pytest", timeout=1)
+    assert time.monotonic() - start < 5  # 2 s wait; the child would hold a pipe for 15 s
+    [(args, client)] = clients
+    assert kills == [["docker", "kill", args[args.index("--name") + 1]]]
+    assert client.wait(timeout=5) is not None  # the docker client was killed
 
 
 def test_undeletable_leftover_does_not_crash_a_run(monkeypatch, tmp_path):
     def locked(*args, **kwargs):
         raise PermissionError("[WinError 5] Access is denied")
 
-    FakeSubprocess(monkeypatch, subprocess.CompletedProcess([], 0, "1 passed"))
+    FakeSubprocess(monkeypatch, "1 passed")
     monkeypatch.setattr("tempfile.tempdir", str(tmp_path))  # pytest deletes what we can't
     with monkeypatch.context() as m:
         m.setattr("os.unlink", locked)
@@ -274,13 +321,14 @@ def test_undeletable_leftover_does_not_crash_a_run(monkeypatch, tmp_path):
 
 
 def test_progress_goes_to_stderr(monkeypatch, tmp_path, capsys):
-    FakeSubprocess(monkeypatch, subprocess.CompletedProcess([], 0, "1 passed"))
+    FakeSubprocess(monkeypatch, "1 passed")
     run_loop(ScriptedClient({"content": "done"}), "m", tmp_path, "do it", lambda c: "")
     result = sandbox.run_task(TASK, CopyAgent(TASK.path / "reference"))
     score(TASK, result.files)
     out, err = capsys.readouterr()
     lines = err.splitlines()
-    assert lines[:3] == ["agent turn 1", "running hidden tests", "scoring: test run 1/30"]
+    assert lines[:2] == ["agent turn 1", "running hidden tests"]
+    assert re.fullmatch(r"scoring: test run 1/30 \(\d+\.\d s\)", lines[2])
     assert out == ""
 
 
@@ -316,5 +364,5 @@ def test_run_task_in_docker(images, solution, passed):
 def test_score_in_docker(images):
     files = sandbox.read_files(TASK.path / "reference")
     files["email_validator.py"] += "\n\ndef unused():\n    return 1\n"
-    scores = score(TASK, files)
+    scores, _ = score(TASK, files)
     assert (scores["removable_lines"], scores["removable_share"]) == (2, 0.25)
